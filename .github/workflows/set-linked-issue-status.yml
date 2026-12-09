@@ -1,0 +1,102 @@
+name: Set linked issue status
+
+# Reusable. Moves the issues a pull request closes ("Closes #123" in the PR body, the §19.7 PR
+# template convention) to a Status on the product's Project board.
+#
+# Why this exists: the built-in "Code review approved" workflow moves only the pull request's own
+# card. The issue card is the one people watch, so the caller runs this when a review approves the
+# PR, with status: Testing. (PR opened -> In Review is the built-in "Pull request linked to issue".)
+
+on:
+  workflow_call:
+    inputs:
+      project-url:
+        description: 'e.g. https://github.com/orgs/APPCO-PTE-LTD/projects/1'
+        required: true
+        type: string
+      status:
+        description: 'Status option name to set, e.g. Testing'
+        required: true
+        type: string
+    secrets:
+      project-token:
+        description: 'PAT or App token with organization Projects: read and write'
+        required: true
+
+jobs:
+  move:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Move linked issues
+        env:
+          GH_TOKEN: ${{ secrets.project-token }}
+          PROJECT_URL: ${{ inputs.project-url }}
+          TARGET_STATUS: ${{ inputs.status }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          PROJECT_NUMBER="${PROJECT_URL##*/}"
+
+          # Issues this PR closes, with their items on this project.
+          items=$(gh api graphql -f owner="$OWNER" -f repo="$REPO" -F pr="$PR" -f query='
+            query($owner:String!, $repo:String!, $pr:Int!) {
+              repository(owner:$owner, name:$repo) {
+                pullRequest(number:$pr) {
+                  closingIssuesReferences(first:20) {
+                    nodes {
+                      number
+                      projectItems(first:20) {
+                        nodes { id project { id number } }
+                      }
+                    }
+                  }
+                }
+              }
+            }' --jq "
+              .data.repository.pullRequest.closingIssuesReferences.nodes[]
+              | .number as \$n
+              | .projectItems.nodes[]
+              | select(.project.number == $PROJECT_NUMBER)
+              | \"\(.project.id) \(.id) \(\$n)\"
+            ")
+
+          if [ -z "$items" ]; then
+            echo "No linked issue on project #$PROJECT_NUMBER — nothing to do."
+            echo "(If you expected one, check the PR body says 'Closes #<n>'.)"
+            exit 0
+          fi
+
+          project_id="${items%% *}"
+          read -r field_id option_id <<<"$(gh api graphql \
+            -f project="$project_id" -f status="$TARGET_STATUS" -f query='
+            query($project:ID!, $status:String!) {
+              node(id:$project) {
+                ... on ProjectV2 {
+                  field(name:"Status") {
+                    ... on ProjectV2SingleSelectField {
+                      id
+                      options(names:[$status]) { id }
+                    }
+                  }
+                }
+              }
+            }' --jq '.data.node.field | "\(.id) \(.options[0].id // "")"')"
+
+          if [ -z "$option_id" ]; then
+            echo "::error::Project #$PROJECT_NUMBER has no Status option named '$TARGET_STATUS'"
+            exit 1
+          fi
+
+          while read -r project_id item_id issue_number; do
+            gh api graphql -f project="$project_id" -f item="$item_id" \
+              -f field="$field_id" -f option="$option_id" -f query='
+              mutation($project:ID!, $item:ID!, $field:ID!, $option:String!) {
+                updateProjectV2ItemFieldValue(input:{
+                  projectId:$project, itemId:$item, fieldId:$field,
+                  value:{ singleSelectOptionId:$option }
+                }) { projectV2Item { id } }
+              }' >/dev/null
+            echo "Issue #$issue_number -> $TARGET_STATUS"
+          done <<<"$items"
