@@ -1,0 +1,170 @@
+name: Sync from board
+
+# Reusable. For every Project in `projects`, in one job:
+#   - card in "In Progress" -> issue Status = In progress, and Start date filled if empty
+#   - card in "Done"        -> End date filled if empty
+# A date that is already set is never overwritten, so moving a card back and forth keeps the
+# first date.
+#
+# Why this exists: the built-in project workflows can set a card's Status but never a date or the
+# issue's own status, and Actions gets no event when a card moves on a board (projects_v2_item is
+# webhook-only). So one scheduled caller reads the boards.
+#
+# Why not the built-in "Sync with issue status": a closed issue always has a closed status (Done),
+# so sync drags the card to Done the moment a merged PR closes its issue, skipping Testing. Keep it
+# off; this job covers the one direction we want (board In Progress -> issue In progress).
+#
+# Start date and End date are organization issue fields, written to the issue itself.
+
+on:
+  workflow_call:
+    inputs:
+      projects:
+        description: >-
+          JSON list of projects. Status names default to "In Progress" / "Done", e.g.
+          [{"number":9},{"number":5,"in-progress":"In Delivery","done":"Shipped"}]
+        required: true
+        type: string
+      org:
+        description: 'Organization that owns the projects'
+        required: false
+        type: string
+        default: 'APPCO-PTE-LTD'
+      issue-status:
+        description: 'Issue status to set when a card is in progress (empty skips this)'
+        required: false
+        type: string
+        default: 'In progress'
+      start-date-field:
+        description: 'Name of the organization issue field for the start date'
+        required: false
+        type: string
+        default: 'Start date'
+      end-date-field:
+        description: 'Name of the organization issue field for the end date'
+        required: false
+        type: string
+        default: 'End date'
+      timezone:
+        description: 'Timezone that decides what "today" is'
+        required: false
+        type: string
+        default: 'Asia/Singapore'
+      lookback-days:
+        description: 'Only check cards whose board entry changed in this many days'
+        required: false
+        type: number
+        default: 4
+    secrets:
+      project-token:
+        description: 'Fine-grained PAT: org Projects read/write, org Issue fields read, repo Issues read/write'
+        required: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync issues from the boards
+        env:
+          GH_TOKEN: ${{ secrets.project-token }}
+          PROJECTS: ${{ inputs.projects }}
+          ORG: ${{ inputs.org }}
+          ISSUE_STATUS: ${{ inputs.issue-status }}
+          START_FIELD: ${{ inputs.start-date-field }}
+          END_FIELD: ${{ inputs.end-date-field }}
+          TZ_NAME: ${{ inputs.timezone }}
+          LOOKBACK: ${{ inputs.lookback-days }}
+        run: |
+          set -euo pipefail
+          api() { gh api -H 'X-GitHub-Api-Version: 2026-03-10' "$@"; }
+
+          TODAY="$(TZ="$TZ_NAME" date +%F)"
+          SINCE="$(date -u -d "-$LOOKBACK days" +%FT%TZ)"
+
+          # Organization issue field IDs, by name.
+          fields=$(api "/orgs/$ORG/issue-fields") || {
+            echo "::error::Cannot read $ORG's issue fields. The token needs organization Issue fields: read."
+            exit 1
+          }
+          start_id=$(jq -r --arg n "$START_FIELD" '.[] | select(.name==$n) | .id' <<<"$fields")
+          end_id=$(jq -r --arg n "$END_FIELD" '.[] | select(.name==$n) | .id' <<<"$fields")
+          if [ -z "$start_id" ] || [ -z "$end_id" ]; then
+            echo "::error::$ORG needs date issue fields named '$START_FIELD' and '$END_FIELD'"
+            exit 1
+          fi
+
+          # Fills a date issue field if the issue has no value for it yet.
+          fill_date() { # repo number field_id field_name
+            local has
+            has=$(api "/repos/$1/issues/$2/issue-field-values?per_page=100" \
+              --jq "[.[] | select(.issue_field_id == $3 and .value != null)] | length") \
+              || { echo "::warning::$1#$2: could not read issue fields"; return 0; }
+            [ "$has" = "0" ] || return 0
+            # POST adds this one value and leaves the issue's other fields alone (PUT would wipe them).
+            if jq -n --argjson id "$3" --arg d "$TODAY" '{issue_field_values:[{field_id:$id, value:$d}]}' \
+              | api -X POST "/repos/$1/issues/$2/issue-field-values" --input - >/dev/null; then
+              echo "  $1#$2 $4 = $TODAY"
+            else
+              echo "::warning::$1#$2: could not set $4"
+            fi
+          }
+
+          # Sets the issue's own status, only on open issues that are not already there.
+          set_status() { # repo number
+            [ -n "$ISSUE_STATUS" ] || return 0
+            local cur now
+            cur=$(api "/repos/$1/issues/$2" --jq \
+              '[.state, ((.status | if type == "object" then .name else . end) // "")] | @tsv') \
+              || { echo "::warning::$1#$2: could not read the issue"; return 0; }
+            [ "${cur%%$'\t'*}" = "open" ] || return 0
+            now="${cur#*$'\t'}"
+            [ "${now,,}" != "${ISSUE_STATUS,,}" ] || return 0
+            if api -X PATCH "/repos/$1/issues/$2" -f status="$ISSUE_STATUS" >/dev/null; then
+              echo "  $1#$2 status = $ISSUE_STATUS"
+            else
+              echo "::warning::$1#$2: could not set status '$ISSUE_STATUS' (issue statuses off in that repo?)"
+            fi
+          }
+
+          jq -c '.[]' <<<"$PROJECTS" | while read -r p; do
+            number=$(jq -r '.number' <<<"$p")
+            in_progress=$(jq -r '."in-progress" // "In Progress"' <<<"$p")
+            done_status=$(jq -r '.done // "Done"' <<<"$p")
+            echo "Project #$number ('$in_progress' / '$done_status')"
+
+            # "<status>\t<owner/repo>\t<issue number>" for recently changed cards in either status.
+            items=$(gh api graphql --paginate -f org="$ORG" -F number="$number" -f query='
+              query($org:String!, $number:Int!, $endCursor:String) {
+                organization(login:$org) {
+                  projectV2(number:$number) {
+                    items(first:100, after:$endCursor) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes {
+                        updatedAt
+                        status: fieldValueByName(name:"Status") {
+                          ... on ProjectV2ItemFieldSingleSelectValue { name }
+                        }
+                        content { ... on Issue { number repository { nameWithOwner } } }
+                      }
+                    }
+                  }
+                }
+              }' --jq "
+                .data.organization.projectV2.items.nodes[]
+                | select(.content.number != null and .updatedAt >= \"$SINCE\")
+                | select(.status.name == \"$in_progress\" or .status.name == \"$done_status\")
+                | [.status.name, .content.repository.nameWithOwner, (.content.number|tostring)]
+                | @tsv
+              ")
+
+            [ -n "$items" ] || { echo "  nothing moved recently"; continue; }
+
+            while IFS=$'\t' read -r status repo issue; do
+              if [ "$status" = "$in_progress" ]; then
+                set_status "$repo" "$issue"
+                fill_date "$repo" "$issue" "$start_id" "$START_FIELD"
+              else
+                fill_date "$repo" "$issue" "$end_id" "$END_FIELD"
+              fi
+            done <<<"$items"
+          done
