@@ -1,0 +1,39 @@
+# Copy this file to .github/workflows/board-sync.yml in ONE repository for the whole organization
+# (it checks every board in the list in a single job).
+#
+# Before it works:
+#   1. List every Project below. Boards whose statuses are not "In Progress" / "Done" set their own
+#      names (Portfolio Roadmap: "In Delivery" / "Shipped").
+#   2. Add a repository secret PROJECT_AUTOMATION_TOKEN (see this repo's README). It must be able
+#      to write issues in every repository whose issues are on these boards.
+#
+# Runs every 15 minutes, 09:00-18:45 Singapore time, Monday to Friday (cron is UTC). That is about
+# 880 runs a month, inside the free plan's 2,000 minutes. Cards moved outside those hours are
+# picked up at the next run; lookback-days (default 4) covers a long weekend. Run it by hand from
+# the Actions tab with a bigger lookback to backfill.
+
+name: Board sync
+
+on:
+  schedule:
+    - cron: '*/15 1-10 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      lookback-days:
+        description: 'Check cards moved in the last N days'
+        required: false
+        default: '4'
+
+jobs:
+  sync:
+    uses: APPCO-PTE-LTD/project-workflows/.github/workflows/sync-from-board.yml@v1
+    with:
+      projects: >-
+        [
+          {"number": 9},
+          {"number": 4},
+          {"number": 5, "in-progress": "In Delivery", "done": "Shipped"}
+        ]
+      lookback-days: ${{ fromJSON(inputs.lookback-days || '4') }}
+    secrets:
+      project-token: ${{ secrets.PROJECT_AUTOMATION_TOKEN }}

@@ -5,7 +5,10 @@
 #   2. Add a repository secret PROJECT_AUTOMATION_TOKEN (see this repo's README).
 #
 # Fork PRs do not receive secrets. That is fine for private org repositories, which have no
-# forks; if a repo ever takes outside contributions the `in-review` job will simply no-op.
+# forks; if a repo ever takes outside contributions the `testing` job will simply no-op.
+#
+# PR opened -> issue In Review is the Project's built-in "Pull request linked to issue" workflow,
+# and merged -> Testing is its built-in "Item closed". Both need "Sync with issue status" OFF.
 
 name: Project sync
 
@@ -14,19 +17,24 @@ on:
     types: [opened, transferred, reopened]
   pull_request:
     types: [opened, ready_for_review]
+  pull_request_review:
+    types: [submitted]
 
 jobs:
   add:
+    if: github.event_name != 'pull_request_review'
     uses: APPCO-PTE-LTD/project-workflows/.github/workflows/add-to-project.yml@v1
     with:
       project-url: https://github.com/orgs/APPCO-PTE-LTD/projects/<N>
     secrets:
       project-token: ${{ secrets.PROJECT_AUTOMATION_TOKEN }}
 
-  in-review:
-    if: github.event_name == 'pull_request'
-    uses: APPCO-PTE-LTD/project-workflows/.github/workflows/set-issue-in-review.yml@v1
+  # PR approved -> the issues it closes move to Testing.
+  testing:
+    if: github.event_name == 'pull_request_review' && github.event.review.state == 'approved'
+    uses: APPCO-PTE-LTD/project-workflows/.github/workflows/set-linked-issue-status.yml@v1
     with:
       project-url: https://github.com/orgs/APPCO-PTE-LTD/projects/<N>
+      status: Testing
     secrets:
       project-token: ${{ secrets.PROJECT_AUTOMATION_TOKEN }}
