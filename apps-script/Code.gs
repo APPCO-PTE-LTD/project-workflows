@@ -184,7 +184,7 @@ function readBoard_() {
   const items = [];
   let after = null;
   do {
-    const p = graphql_(query, { org: CONFIG.org, n: CONFIG.project, after }).organization.projectV2;
+    const p = graphql_(query, { org: CONFIG.org, n: CONFIG.project, after }, true).organization.projectV2;
     if (!project) {
       const byName = {};
       p.fields.nodes.forEach((n) => n.name && (byName[n.name] = n.id));
@@ -236,9 +236,20 @@ function readIssueFieldIds_() {
   return ids;
 }
 
-function graphql_(query, variables) {
+function graphql_(query, variables, allowPartial) {
   const r = rest_('post', '/graphql', { query, variables });
-  if (r.errors) throw new Error(r.errors.map((e) => e.message).join('; '));
+  if (r.errors && allowPartial && r.data) {
+    log_(`Skipped ${r.errors.length} board items the token cannot read (pull requests, or issues in repositories it has no access to)`);
+    return r.data;
+  }
+  if (r.errors) {
+    const seen = {};
+    r.errors.forEach((e) => {
+      const key = `${e.message} at ${(e.path || []).map((p) => (typeof p === 'number' ? '#' : p)).join('.')}`;
+      seen[key] = (seen[key] || 0) + 1;
+    });
+    throw new Error(Object.keys(seen).map((k) => `${k} (x${seen[k]})`).join('; '));
+  }
   return r.data;
 }
 
