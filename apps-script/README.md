@@ -8,7 +8,7 @@ Keeps the dates on the **Evanda** board (#9) up to date so its Roadmap shows how
 |---|---|
 | An issue on the board has no **Start date** | Start date = the day the issue was created |
 | The card is in **In Progress** | The issue's own status → *In progress* (open issues), and **Worked at** = today if empty |
-| The card is in **Done** and **End date** is empty | End date = the day the issue closed (today if still open). A merged PR usually sets it first (evanda-next `issue-end-date.yml`), and this never overwrites it |
+| **End date** is empty and the card is in **Done**, or the issue was closed as completed | End date = the day the issue closed (today if still open). A merged PR usually sets it first (evanda-next `issue-end-date.yml`), and this never overwrites it |
 | An open issue has no End date | **Untracked date** = today, so its bar keeps growing |
 | Always | **Bar start** = Worked at, else Start date. **Bar end** = End date, else Untracked date |
 

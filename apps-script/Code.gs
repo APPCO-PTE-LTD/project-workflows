@@ -5,8 +5,8 @@
  *   1. Start date (org issue field) is empty      -> the day the issue was created.
  *   2. Card is in "In Progress"                    -> the issue's own status is "In progress" (open issues),
  *                                                     and Worked at (board field) gets today if empty.
- *   3. Card is in "Done" and End date is empty     -> End date (org issue field) = the day the issue closed
- *                                                     (today if it is still open).
+ *   3. End date is empty and the card is in "Done", -> End date (org issue field) = the day the issue closed
+ *      or the issue was closed as completed            (today if it is still open).
  *      (A merged PR normally fills End date first; this never overwrites it.)
  *   4. Open issue with no End date                 -> Untracked date (board field) = today, so its bar keeps growing.
  *   5. Bar start = Worked at, else Start date.      Bar end = End date, else Untracked date.
@@ -123,7 +123,8 @@ function plan_(item, today) {
   }
 
   let end = item.end;
-  if (item.column === CONFIG.board.done && !end) {
+  const completed = !open && item.stateReason === 'COMPLETED';
+  if (!end && (item.column === CONFIG.board.done || completed)) {
     end = item.closedAt ? day_(new Date(item.closedAt)) : today;
     add(CONFIG.issueFields.end, 'issueField', item.end, end, { field: 'end' });
   }
@@ -175,7 +176,7 @@ function readBoard_() {
       untracked:fieldValueByName(name:"${f.untracked}"){... on ProjectV2ItemFieldDateValue{date}}
       barStart:fieldValueByName(name:"${f.barStart}"){... on ProjectV2ItemFieldDateValue{date}}
       barEnd:fieldValueByName(name:"${f.barEnd}"){... on ProjectV2ItemFieldDateValue{date}}
-      content{... on Issue{number state createdAt closedAt repository{nameWithOwner} status{name}
+      content{... on Issue{number state stateReason createdAt closedAt repository{nameWithOwner} status{name}
         issueFieldValues(first:50){nodes{... on IssueFieldDateValue{value field{... on IssueFieldDate{name}}}}}}}
     }}}}}`;
 
@@ -207,6 +208,7 @@ function readBoard_() {
         state: c.state,
         createdAt: c.createdAt,
         closedAt: c.closedAt,
+        stateReason: c.stateReason,
         issueStatus: c.status && c.status.name,
         column: n.column && n.column.name,
         start: dates[CONFIG.issueFields.start] || null,
