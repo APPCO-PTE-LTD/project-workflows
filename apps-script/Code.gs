@@ -10,6 +10,7 @@
  *      (A merged PR normally fills End date first; this never overwrites it.)
  *   4. Open issue with no End date                 -> Untracked date (board field) = today, so its bar keeps growing.
  *   5. Bar start = Worked at, else Start date.      Bar end = End date, else Untracked date.
+ *      If that would start the bar after it ends, Bar start falls back to Start date, then the creation day.
  *      The Roadmap view draws Bar start -> Bar end.
  *
  * Everything is idempotent: a run only writes values that differ, so it is safe to run every few minutes.
@@ -114,8 +115,8 @@ function plan_(item, today) {
   add(CONFIG.issueFields.start, 'issueField', item.start, start, { field: 'start' });
 
   let workedAt = item.workedAt;
-  if (item.column === CONFIG.board.inProgress) {
-    if (open && (item.issueStatus || '').toLowerCase() !== CONFIG.issueStatus.toLowerCase()) {
+  if (item.column === CONFIG.board.inProgress && open) {
+    if ((item.issueStatus || '').toLowerCase() !== CONFIG.issueStatus.toLowerCase()) {
       add('Issue status', 'issueStatus', item.issueStatus, CONFIG.issueStatus);
     }
     if (!workedAt) workedAt = today;
@@ -135,8 +136,15 @@ function plan_(item, today) {
     add(f.untracked, 'boardField', item.untracked, untracked, { field: 'untracked' });
   }
 
-  add(f.barStart, 'boardField', item.barStart, workedAt || start, { field: 'barStart' });
-  add(f.barEnd, 'boardField', item.barEnd, end || untracked, { field: 'barEnd' });
+  const barEnd = end || untracked;
+  let barStart = workedAt || start;
+  if (barEnd && barStart > barEnd) {
+    // A bar cannot start after it ends (e.g. a hand-typed Start date later than the End date):
+    // fall back to Start date, then the creation day, then a one-day bar.
+    barStart = [start, day_(new Date(item.createdAt))].find((d) => d && d <= barEnd) || barEnd;
+  }
+  add(f.barStart, 'boardField', item.barStart, barStart, { field: 'barStart' });
+  add(f.barEnd, 'boardField', item.barEnd, barEnd, { field: 'barEnd' });
   return changes;
 }
 
