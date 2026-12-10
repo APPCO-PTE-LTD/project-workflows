@@ -1,0 +1,281 @@
+/**
+ * Board sync for a GitHub Project, run by Google Apps Script on a timer.
+ *
+ * What it keeps true for every issue on the board (pull requests and drafts are skipped):
+ *   1. Start date (org issue field) is empty      -> the day the issue was created.
+ *   2. Card is in "In Progress"                    -> the issue's own status is "In progress" (open issues),
+ *                                                     and Worked at (board field) gets today if empty.
+ *   3. End date is empty and the card is in "Done", -> End date (org issue field) = the day the issue closed
+ *      or the issue was closed as completed            (today if it is still open).
+ *      (A merged PR normally fills End date first; this never overwrites it.)
+ *   4. Open issue with no End date                 -> Untracked date (board field) = today, so its bar keeps growing.
+ *   5. Bar start = Worked at, else Start date.      Bar end = End date, else Untracked date.
+ *      The Roadmap view draws Bar start -> Bar end.
+ *
+ * Everything is idempotent: a run only writes values that differ, so it is safe to run every few minutes.
+ *
+ * Script properties (Project Settings -> Script properties):
+ *   GITHUB_TOKEN  required. Fine-grained PAT: org Projects read/write, org Issue fields read,
+ *                 Issues read/write on the board's repositories.
+ *   DRY_RUN       "false" to write. Anything else (or unset) only logs what would change.
+ */
+
+const CONFIG = {
+  org: 'APPCO-PTE-LTD',
+  project: 9, // Evanda
+  timezone: 'Asia/Manila', // same day boundary as evanda-next's issue-end-date.yml
+  board: { inProgress: 'In Progress', done: 'Done' },
+  issueStatus: 'In progress', // the issue's own status set when the card is In Progress
+  issueFields: { start: 'Start date', end: 'End date' }, // org issue fields
+  boardFields: { workedAt: 'Worked at', untracked: 'Untracked date', barStart: 'Bar start', barEnd: 'Bar end' },
+  workHours: { days: [1, 2, 3, 4, 5], from: 8, to: 20 }, // local time; runs outside are skipped
+  maxRunMs: 5 * 60 * 1000, // stop early, the next run picks up the rest (Apps Script limit is 6 min)
+};
+
+const API = 'https://api.github.com';
+const API_VERSION = '2026-03-10';
+
+/** Timer entry point. */
+function syncBoard() {
+  if (!inWorkHours_(new Date())) return;
+  run_();
+}
+
+/** Run once now, ignoring work hours. Use this from the editor. */
+function syncBoardNow() {
+  run_();
+}
+
+/** Creates the 15-minute timer (run once from the editor). */
+function installTrigger() {
+  ScriptApp.getProjectTriggers()
+    .filter((t) => t.getHandlerFunction() === 'syncBoard')
+    .forEach((t) => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('syncBoard').timeBased().everyMinutes(15).create();
+  Logger.log('Trigger installed: syncBoard every 15 minutes');
+}
+
+function run_() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) {
+    Logger.log('Another run is in progress, skipping');
+    return;
+  }
+  try {
+    sync_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function sync_() {
+  const started = Date.now();
+  const dryRun = PropertiesService.getScriptProperties().getProperty('DRY_RUN') !== 'false';
+  const today = day_(new Date());
+  const { project, items } = readBoard_();
+  const issueFieldIds = readIssueFieldIds_();
+  const counts = {};
+  let stopped = false;
+
+  log_(`${dryRun ? 'DRY RUN, nothing is written. ' : ''}${project.title} #${CONFIG.project}: ${items.length} items, today ${today}`);
+
+  for (const item of items) {
+    if (Date.now() - started > CONFIG.maxRunMs) {
+      stopped = true;
+      break;
+    }
+    const changes = plan_(item, today);
+    for (const c of changes) {
+      counts[c.what] = (counts[c.what] || 0) + 1;
+      log_(`${item.ref} ${c.what}: ${c.from || '(empty)'} -> ${c.to || '(empty)'}`);
+      if (dryRun) continue;
+      try {
+        apply_(c, item, project, issueFieldIds);
+      } catch (e) {
+        log_(`WARNING ${item.ref} ${c.what}: ${e.message}`);
+      }
+    }
+  }
+
+  const summary = Object.keys(counts).map((k) => `${k} ${counts[k]}`).join(', ') || 'nothing to change';
+  log_(`${dryRun ? 'Would change' : 'Changed'}: ${summary}${stopped ? ' (stopped early, next run continues)' : ''}`);
+}
+
+/** Works out what should change for one board item. Pure: reads nothing, writes nothing. */
+function plan_(item, today) {
+  const f = CONFIG.boardFields;
+  const changes = [];
+  const add = (what, kind, from, to, extra) => {
+    if ((from || '') !== (to || '')) changes.push(Object.assign({ what, kind, from, to }, extra));
+  };
+
+  const open = item.state === 'OPEN';
+  const start = item.start || day_(new Date(item.createdAt));
+  add(CONFIG.issueFields.start, 'issueField', item.start, start, { field: 'start' });
+
+  let workedAt = item.workedAt;
+  if (item.column === CONFIG.board.inProgress) {
+    if (open && (item.issueStatus || '').toLowerCase() !== CONFIG.issueStatus.toLowerCase()) {
+      add('Issue status', 'issueStatus', item.issueStatus, CONFIG.issueStatus);
+    }
+    if (!workedAt) workedAt = today;
+    add(f.workedAt, 'boardField', item.workedAt, workedAt, { field: 'workedAt' });
+  }
+
+  let end = item.end;
+  const completed = !open && item.stateReason === 'COMPLETED';
+  if (!end && (item.column === CONFIG.board.done || completed)) {
+    end = item.closedAt ? day_(new Date(item.closedAt)) : today;
+    add(CONFIG.issueFields.end, 'issueField', item.end, end, { field: 'end' });
+  }
+
+  let untracked = item.untracked;
+  if (open && !end) {
+    untracked = today;
+    add(f.untracked, 'boardField', item.untracked, untracked, { field: 'untracked' });
+  }
+
+  add(f.barStart, 'boardField', item.barStart, workedAt || start, { field: 'barStart' });
+  add(f.barEnd, 'boardField', item.barEnd, end || untracked, { field: 'barEnd' });
+  return changes;
+}
+
+function apply_(c, item, project, issueFieldIds) {
+  if (c.kind === 'issueStatus') {
+    rest_('patch', `/repos/${item.repo}/issues/${item.number}`, { status: c.to });
+  } else if (c.kind === 'issueField') {
+    // POST adds this one value and leaves the issue's other fields alone (PUT would replace them all).
+    rest_('post', `/repos/${item.repo}/issues/${item.number}/issue-field-values`, {
+      issue_field_values: [{ field_id: issueFieldIds[c.field], value: c.to }],
+    });
+  } else {
+    const fieldId = project.fieldIds[c.field];
+    if (c.to) {
+      graphql_(
+        `mutation($p:ID!,$i:ID!,$f:ID!,$d:Date!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{date:$d}}){clientMutationId}}`,
+        { p: project.id, i: item.id, f: fieldId, d: c.to }
+      );
+    } else {
+      graphql_(
+        `mutation($p:ID!,$i:ID!,$f:ID!){clearProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f}){clientMutationId}}`,
+        { p: project.id, i: item.id, f: fieldId }
+      );
+    }
+  }
+}
+
+/** Reads the board's fields and every issue on it, with the values the sync needs. */
+function readBoard_() {
+  const f = CONFIG.boardFields;
+  const query = `query($org:String!,$n:Int!,$after:String){organization(login:$org){projectV2(number:$n){
+    id title fields(first:100){nodes{... on ProjectV2FieldCommon{id name}}}
+    items(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{
+      id isArchived
+      column:fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}}
+      workedAt:fieldValueByName(name:"${f.workedAt}"){... on ProjectV2ItemFieldDateValue{date}}
+      untracked:fieldValueByName(name:"${f.untracked}"){... on ProjectV2ItemFieldDateValue{date}}
+      barStart:fieldValueByName(name:"${f.barStart}"){... on ProjectV2ItemFieldDateValue{date}}
+      barEnd:fieldValueByName(name:"${f.barEnd}"){... on ProjectV2ItemFieldDateValue{date}}
+      content{... on Issue{number state stateReason createdAt closedAt repository{nameWithOwner} status{name}
+        issueFieldValues(first:50){nodes{... on IssueFieldDateValue{value field{... on IssueFieldDate{name}}}}}}}
+    }}}}}`;
+
+  let project = null;
+  const items = [];
+  let after = null;
+  do {
+    const p = graphql_(query, { org: CONFIG.org, n: CONFIG.project, after }).organization.projectV2;
+    if (!project) {
+      const byName = {};
+      p.fields.nodes.forEach((n) => n.name && (byName[n.name] = n.id));
+      const fieldIds = {};
+      Object.keys(f).forEach((k) => {
+        if (!byName[f[k]]) throw new Error(`Board #${CONFIG.project} has no field named "${f[k]}"`);
+        fieldIds[k] = byName[f[k]];
+      });
+      project = { id: p.id, title: p.title, fieldIds };
+    }
+    p.items.nodes.forEach((n) => {
+      const c = n.content;
+      if (n.isArchived || !c || !c.number || !c.repository) return; // archived, drafts, pull requests
+      const dates = {};
+      (c.issueFieldValues.nodes || []).forEach((v) => v.field && (dates[v.field.name] = v.value));
+      items.push({
+        id: n.id,
+        ref: `${c.repository.nameWithOwner.split('/')[1]}#${c.number}`,
+        repo: c.repository.nameWithOwner,
+        number: c.number,
+        state: c.state,
+        createdAt: c.createdAt,
+        closedAt: c.closedAt,
+        stateReason: c.stateReason,
+        issueStatus: c.status && c.status.name,
+        column: n.column && n.column.name,
+        start: dates[CONFIG.issueFields.start] || null,
+        end: dates[CONFIG.issueFields.end] || null,
+        workedAt: n.workedAt && n.workedAt.date,
+        untracked: n.untracked && n.untracked.date,
+        barStart: n.barStart && n.barStart.date,
+        barEnd: n.barEnd && n.barEnd.date,
+      });
+    });
+    after = p.items.pageInfo.hasNextPage ? p.items.pageInfo.endCursor : null;
+  } while (after);
+  return { project, items };
+}
+
+/** Numeric ids of the org issue fields, for the REST issue-field-values endpoint. */
+function readIssueFieldIds_() {
+  const all = rest_('get', `/orgs/${CONFIG.org}/issue-fields`);
+  const ids = {};
+  Object.keys(CONFIG.issueFields).forEach((k) => {
+    const hit = all.find((x) => x.name === CONFIG.issueFields[k]);
+    if (!hit) throw new Error(`${CONFIG.org} has no issue field named "${CONFIG.issueFields[k]}"`);
+    ids[k] = hit.id;
+  });
+  return ids;
+}
+
+function graphql_(query, variables) {
+  const r = rest_('post', '/graphql', { query, variables });
+  if (r.errors) throw new Error(r.errors.map((e) => e.message).join('; '));
+  return r.data;
+}
+
+function rest_(method, path, body) {
+  const token = PropertiesService.getScriptProperties().getProperty('GITHUB_TOKEN');
+  if (!token) throw new Error('Set the GITHUB_TOKEN script property');
+  const options = {
+    method,
+    muteHttpExceptions: true,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': API_VERSION,
+    },
+  };
+  if (body) {
+    options.contentType = 'application/json';
+    options.payload = JSON.stringify(body);
+  }
+  const res = UrlFetchApp.fetch(API + path, options);
+  const code = res.getResponseCode();
+  const text = res.getContentText();
+  if (code >= 300) throw new Error(`${method.toUpperCase()} ${path} -> ${code} ${text.slice(0, 300)}`);
+  return text ? JSON.parse(text) : null;
+}
+
+function day_(date) {
+  return Utilities.formatDate(date, CONFIG.timezone, 'yyyy-MM-dd');
+}
+
+function inWorkHours_(date) {
+  const dow = Number(Utilities.formatDate(date, CONFIG.timezone, 'u')) % 7; // 1=Mon ... 7=Sun -> 0
+  const hour = Number(Utilities.formatDate(date, CONFIG.timezone, 'H'));
+  const w = CONFIG.workHours;
+  return w.days.indexOf(dow) !== -1 && hour >= w.from && hour < w.to;
+}
+
+function log_(msg) {
+  Logger.log(msg);
+}
