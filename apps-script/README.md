@@ -1,6 +1,6 @@
 # Board sync (Google Apps Script)
 
-Keeps the dates on the **Evanda** board (#9) up to date so its Roadmap shows how long each issue has existed, when work started, and when it finished. It runs every 15 minutes in work hours (Mon–Fri, 08:00–20:00 Manila time). Board sync is the only part that runs in Apps Script; adding issues to the board and PR approved → Testing stay in GitHub Actions.
+Keeps the dates on the **Evanda** board (#9) up to date so its Roadmap shows how long each issue has existed, when work started, and when it finished. It runs every 5 minutes in work hours (Mon–Fri, 08:00–20:00 Manila time). Board sync is the only part that runs in Apps Script; adding issues to the board and PR approved → Testing stay in GitHub Actions.
 
 ## What it does
 
@@ -29,7 +29,7 @@ Pull requests, draft items and archived items are skipped. A run only writes val
    - `GITHUB_TOKEN`: a fine-grained PAT owned by APPCO-PTE-LTD with organization *Projects: read and write* and *Issue fields: read*, plus *Issues: read and write* on the evanda-* repositories.
    - `DRY_RUN`: leave it unset or `true` at first. Each run then only logs what it would change (Executions → the run → Logs).
 3. Run `syncBoardNow` once from the editor and approve the permissions. Check the log.
-4. Run `installTrigger` once to create the 15-minute timer.
+4. Run `installTrigger` once to create the timer (every `CONFIG.everyMinutes`, 5 by default). Run it again after changing the interval.
 5. When the log looks right, set `DRY_RUN` to `false`.
 
 To pause it, delete the trigger (Triggers, in the left bar) or set `DRY_RUN` back to `true`.
@@ -44,4 +44,4 @@ This runs `Code.gs` against the live board with your `gh` login. The harness ref
 
 ## Cost
 
-Nothing. It doesn't use GitHub Actions minutes. One run makes 3 API reads (about 200 items), plus one write per changed value. That's well under Apps Script's quotas (20k URL fetches a day for consumer accounts, 100k for Workspace).
+Nothing. It doesn't use GitHub Actions minutes. One run costs about 3 GraphQL points (one per 100 board items) plus one REST call, and one write per changed value. Every 5 minutes that's about 36 points an hour, under 1% of the token's 5,000-point hourly limit, and about 30 minutes of Apps Script run time a day. Every 1 minute would be about 3.6%.

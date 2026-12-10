@@ -30,6 +30,7 @@ const CONFIG = {
   issueFields: { start: 'Start date', end: 'End date' }, // org issue fields
   boardFields: { workedAt: 'Worked at', untracked: 'Untracked date', barStart: 'Bar start', barEnd: 'Bar end' },
   workHours: { days: [1, 2, 3, 4, 5], from: 8, to: 20 }, // local time; runs outside are skipped
+  everyMinutes: 5, // timer interval: 1, 5, 10, 15 or 30 (Apps Script's options). Run installTrigger after changing it
   maxRunMs: 5 * 60 * 1000, // stop early, the next run picks up the rest (Apps Script limit is 6 min)
 };
 
@@ -47,13 +48,13 @@ function syncBoardNow() {
   run_();
 }
 
-/** Creates the 15-minute timer (run once from the editor). */
+/** Creates the timer (run once from the editor, and again after changing everyMinutes). */
 function installTrigger() {
   ScriptApp.getProjectTriggers()
     .filter((t) => t.getHandlerFunction() === 'syncBoard')
     .forEach((t) => ScriptApp.deleteTrigger(t));
-  ScriptApp.newTrigger('syncBoard').timeBased().everyMinutes(15).create();
-  Logger.log('Trigger installed: syncBoard every 15 minutes');
+  ScriptApp.newTrigger('syncBoard').timeBased().everyMinutes(CONFIG.everyMinutes).create();
+  Logger.log(`Trigger installed: syncBoard every ${CONFIG.everyMinutes} minutes`);
 }
 
 function run_() {
