@@ -1,7 +1,9 @@
 /**
- * Board sync for a GitHub Project, run by Google Apps Script on a timer.
+ * Board sync for GitHub Projects, run by Google Apps Script on a timer.
+ * Each board in CONFIG.projects is synced in turn; an error on one board is logged and the
+ * next board still runs.
  *
- * What it keeps true for every issue on the board (pull requests and drafts are skipped):
+ * What it keeps true for every issue on each board (pull requests and drafts are skipped):
  *   1. Start date (org issue field) is empty      -> the day the issue was created.
  *   2. Card is in "In Progress"                    -> the issue's own status is "In progress" (open issues),
  *                                                     and Worked at (board field) gets today if empty.
@@ -16,20 +18,25 @@
  *
  * Script properties (Project Settings -> Script properties):
  *   GITHUB_TOKEN  required. Fine-grained PAT: org Projects read/write, org Issue fields read,
- *                 Issues read/write on the board's repositories.
+ *                 Issues read/write on every repository whose issues are on these boards.
  *   DRY_RUN       "false" to write. Anything else (or unset) only logs what would change.
  */
 
 const CONFIG = {
   org: 'APPCO-PTE-LTD',
-  project: 9, // Evanda
+  // Boards to sync. Add a product by adding a line. A board can override the column names,
+  // e.g. { number: 5, name: 'Portfolio', board: { inProgress: 'In Delivery', done: 'Shipped' } }.
+  projects: [
+    { number: 9, name: 'Evanda' },
+    { number: 4, name: 'Ouna' },
+  ],
   timezone: 'Asia/Manila', // same day boundary as evanda-next's issue-end-date.yml
-  board: { inProgress: 'In Progress', done: 'Done' },
+  board: { inProgress: 'In Progress', done: 'Done' }, // default column names
   issueStatus: 'In progress', // the issue's own status set when the card is In Progress
   issueFields: { start: 'Start date', end: 'End date' }, // org issue fields
   boardFields: { workedAt: 'Worked at', untracked: 'Untracked date', barStart: 'Bar start', barEnd: 'Bar end' },
   workHours: { days: [1, 2, 3, 4, 5], from: 8, to: 20 }, // local time; runs outside are skipped
-  maxRunMs: 5 * 60 * 1000, // stop early, the next run picks up the rest (Apps Script limit is 6 min)
+  maxRunMs: 5 * 60 * 1000, // whole run, all boards; stop early, the next run picks up the rest (Apps Script limit is 6 min)
 };
 
 const API = 'https://api.github.com';
@@ -72,19 +79,36 @@ function sync_() {
   const started = Date.now();
   const dryRun = PropertiesService.getScriptProperties().getProperty('DRY_RUN') !== 'false';
   const today = day_(new Date());
-  const { project, items } = readBoard_();
   const issueFieldIds = readIssueFieldIds_();
+
+  for (const target of CONFIG.projects) {
+    if (Date.now() - started > CONFIG.maxRunMs) {
+      log_(`Out of time, ${target.name} #${target.number} waits for the next run`);
+      continue;
+    }
+    try {
+      syncProject_(target, { started, dryRun, today, issueFieldIds });
+    } catch (e) {
+      log_(`ERROR ${target.name} #${target.number}: ${e.message}`);
+    }
+  }
+}
+
+function syncProject_(target, run) {
+  const { started, dryRun, today, issueFieldIds } = run;
+  const columns = Object.assign({}, CONFIG.board, target.board);
+  const { project, items } = readBoard_(target.number);
   const counts = {};
   let stopped = false;
 
-  log_(`${dryRun ? 'DRY RUN, nothing is written. ' : ''}${project.title} #${CONFIG.project}: ${items.length} items, today ${today}`);
+  log_(`${dryRun ? 'DRY RUN, nothing is written. ' : ''}${project.title} #${target.number}: ${items.length} items, today ${today}`);
 
   for (const item of items) {
     if (Date.now() - started > CONFIG.maxRunMs) {
       stopped = true;
       break;
     }
-    const changes = plan_(item, today);
+    const changes = plan_(item, today, columns);
     for (const c of changes) {
       counts[c.what] = (counts[c.what] || 0) + 1;
       log_(`${item.ref} ${c.what}: ${c.from || '(empty)'} -> ${c.to || '(empty)'}`);
@@ -98,11 +122,11 @@ function sync_() {
   }
 
   const summary = Object.keys(counts).map((k) => `${k} ${counts[k]}`).join(', ') || 'nothing to change';
-  log_(`${dryRun ? 'Would change' : 'Changed'}: ${summary}${stopped ? ' (stopped early, next run continues)' : ''}`);
+  log_(`${project.title} #${target.number} ${dryRun ? 'would change' : 'changed'}: ${summary}${stopped ? ' (stopped early, next run continues)' : ''}`);
 }
 
 /** Works out what should change for one board item. Pure: reads nothing, writes nothing. */
-function plan_(item, today) {
+function plan_(item, today, columns) {
   const f = CONFIG.boardFields;
   const changes = [];
   const add = (what, kind, from, to, extra) => {
@@ -114,7 +138,7 @@ function plan_(item, today) {
   add(CONFIG.issueFields.start, 'issueField', item.start, start, { field: 'start' });
 
   let workedAt = item.workedAt;
-  if (item.column === CONFIG.board.inProgress) {
+  if (item.column === columns.inProgress) {
     if (open && (item.issueStatus || '').toLowerCase() !== CONFIG.issueStatus.toLowerCase()) {
       add('Issue status', 'issueStatus', item.issueStatus, CONFIG.issueStatus);
     }
@@ -124,7 +148,7 @@ function plan_(item, today) {
 
   let end = item.end;
   const completed = !open && item.stateReason === 'COMPLETED';
-  if (!end && (item.column === CONFIG.board.done || completed)) {
+  if (!end && (item.column === columns.done || completed)) {
     end = item.closedAt ? day_(new Date(item.closedAt)) : today;
     add(CONFIG.issueFields.end, 'issueField', item.end, end, { field: 'end' });
   }
@@ -165,7 +189,7 @@ function apply_(c, item, project, issueFieldIds) {
 }
 
 /** Reads the board's fields and every issue on it, with the values the sync needs. */
-function readBoard_() {
+function readBoard_(number) {
   const f = CONFIG.boardFields;
   const query = `query($org:String!,$n:Int!,$after:String){organization(login:$org){projectV2(number:$n){
     id title fields(first:100){nodes{... on ProjectV2FieldCommon{id name}}}
@@ -184,13 +208,13 @@ function readBoard_() {
   const items = [];
   let after = null;
   do {
-    const p = graphql_(query, { org: CONFIG.org, n: CONFIG.project, after }).organization.projectV2;
+    const p = graphql_(query, { org: CONFIG.org, n: number, after }).organization.projectV2;
     if (!project) {
       const byName = {};
       p.fields.nodes.forEach((n) => n.name && (byName[n.name] = n.id));
       const fieldIds = {};
       Object.keys(f).forEach((k) => {
-        if (!byName[f[k]]) throw new Error(`Board #${CONFIG.project} has no field named "${f[k]}"`);
+        if (!byName[f[k]]) throw new Error(`Board #${number} has no field named "${f[k]}"`);
         fieldIds[k] = byName[f[k]];
       });
       project = { id: p.id, title: p.title, fieldIds };
