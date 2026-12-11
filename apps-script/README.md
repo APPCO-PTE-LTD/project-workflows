@@ -1,6 +1,6 @@
 # Board sync (Google Apps Script)
 
-Keeps the dates on the **Evanda** (#9) and **Ouna** (#4) boards up to date so each Roadmap shows how long each issue has existed, when work started, and when it finished. It runs every 15 minutes in work hours (Mon–Fri, 08:00–20:00 Manila time). Board sync is the only part that runs in Apps Script; adding issues to the board and PR approved → Testing stay in GitHub Actions.
+Keeps the dates on the **Evanda** (#9) and **Ouna** (#4) boards up to date so each Roadmap shows how long each issue has existed, when work started, and when it finished. It runs every 5 minutes in work hours (Mon–Fri, 08:00–20:00 Manila time). Board sync is the only part that runs in Apps Script; adding issues to the board and PR approved → Testing stay in GitHub Actions.
 
 ## What it does
 
@@ -40,7 +40,7 @@ Pull requests, draft items and archived items are skipped. A run only writes val
    - `GITHUB_TOKEN`: a fine-grained PAT owned by APPCO-PTE-LTD with organization *Projects: read and write* and *Issue fields: read*, plus *Issues: read and write* on the evanda-* and ouna-* repositories.
    - `DRY_RUN`: leave it unset or `true` at first. Each run then only logs what it would change (Executions → the run → Logs).
 3. Run `syncBoardNow` once from the editor and approve the permissions. Check the log.
-4. Run `installTrigger` once to create the 15-minute timer.
+4. Run `installTrigger` once to create the timer (`CONFIG.everyMinutes`, 5 by default).
 5. When the log looks right, set `DRY_RUN` to `false`.
 
 To pause it, delete the trigger (Triggers, in the left bar) or set `DRY_RUN` back to `true`.
