@@ -1,6 +1,6 @@
 # Board sync (Google Apps Script)
 
-Keeps the dates on the **Evanda** board (#9) up to date so its Roadmap shows how long each issue has existed, when work started, and when it finished. It runs every 15 minutes in work hours (Mon–Fri, 08:00–20:00 Manila time). Board sync is the only part that runs in Apps Script; adding issues to the board and PR approved → Testing stay in GitHub Actions.
+Keeps the dates on the **Evanda** (#9) and **Ouna** (#4) boards up to date so each Roadmap shows how long each issue has existed, when work started, and when it finished. It runs every 15 minutes in work hours (Mon–Fri, 08:00–20:00 Manila time). Board sync is the only part that runs in Apps Script; adding issues to the board and PR approved → Testing stay in GitHub Actions.
 
 ## What it does
 
@@ -18,7 +18,18 @@ The **Roadmap Actual** view draws **Bar start → Bar end**:
 - In progress: the bar starts on the day work began.
 - Finished: the bar ends on its End date.
 
-Start date and End date are org issue fields. Worked at, Untracked date, Bar start and Bar end are fields on board #9 only, so the daily update leaves no entries in the issues' history.
+Start date and End date are org issue fields. Worked at, Untracked date, Bar start and Bar end are fields on each board, so the daily update leaves no entries in the issues' history.
+
+## Boards
+
+The boards are listed in `CONFIG.projects` at the top of `Code.gs`. Each run syncs them one after another. If one board fails (a missing field, say), the error is logged and the other boards still sync.
+
+To add a board:
+
+1. On the board, create four **Date** fields named exactly `Worked at`, `Untracked date`, `Bar start` and `Bar end`, and a Roadmap view (e.g. *Roadmap Actual*) with its dates set to **Bar start → Bar end**.
+2. Make sure the `GITHUB_TOKEN` can write issues in that product's repositories.
+3. Add `{ number: N, name: 'Product' }` to `CONFIG.projects`. If the board's columns aren't called *In Progress* and *Done*, add `board: { inProgress: '…', done: '…' }`.
+4. Run `syncBoardNow` with `DRY_RUN` on and check the log before writes reach the new board.
 
 Pull requests, draft items and archived items are skipped. A run only writes values that differ, so running it again changes nothing.
 
@@ -26,7 +37,7 @@ Pull requests, draft items and archived items are skipped. A run only writes val
 
 1. Create an Apps Script project (script.google.com) owned by the account that will run it. Paste in `Code.gs`, and in Project Settings turn on *Show appsscript.json* and paste in `appsscript.json`. Or push both files with [clasp](https://github.com/google/clasp).
 2. **Project Settings → Script properties**:
-   - `GITHUB_TOKEN`: a fine-grained PAT owned by APPCO-PTE-LTD with organization *Projects: read and write* and *Issue fields: read*, plus *Issues: read and write* on the evanda-* repositories.
+   - `GITHUB_TOKEN`: a fine-grained PAT owned by APPCO-PTE-LTD with organization *Projects: read and write* and *Issue fields: read*, plus *Issues: read and write* on the evanda-* and ouna-* repositories.
    - `DRY_RUN`: leave it unset or `true` at first. Each run then only logs what it would change (Executions → the run → Logs).
 3. Run `syncBoardNow` once from the editor and approve the permissions. Check the log.
 4. Run `installTrigger` once to create the 15-minute timer.
@@ -40,7 +51,7 @@ To pause it, delete the trigger (Triggers, in the left bar) or set `DRY_RUN` bac
 node apps-script/dry-run.mjs
 ```
 
-This runs `Code.gs` against the live board with your `gh` login. The harness refuses every write request, whatever `DRY_RUN` is set to.
+This runs `Code.gs` against the live boards with your `gh` login. The harness refuses every write request, whatever `DRY_RUN` is set to.
 
 ## Cost
 
