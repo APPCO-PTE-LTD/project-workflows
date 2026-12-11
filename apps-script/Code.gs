@@ -12,6 +12,7 @@
  *      (A merged PR normally fills End date first; this never overwrites it.)
  *   4. Open issue with no End date                 -> Untracked date (board field) = today, so its bar keeps growing.
  *   5. Bar start = Worked at, else Start date.      Bar end = End date, else Untracked date.
+ *      If that would start the bar after it ends, Bar start falls back to Start date, then the creation day.
  *      The Roadmap view draws Bar start -> Bar end.
  *
  * Everything is idempotent: a run only writes values that differ, so it is safe to run every few minutes.
@@ -36,6 +37,7 @@ const CONFIG = {
   issueFields: { start: 'Start date', end: 'End date' }, // org issue fields
   boardFields: { workedAt: 'Worked at', untracked: 'Untracked date', barStart: 'Bar start', barEnd: 'Bar end' },
   workHours: { days: [1, 2, 3, 4, 5], from: 8, to: 20 }, // local time; runs outside are skipped
+  everyMinutes: 5, // timer interval: 1, 5, 10, 15 or 30 (Apps Script's options). Run installTrigger after changing it
   maxRunMs: 5 * 60 * 1000, // whole run, all boards; stop early, the next run picks up the rest (Apps Script limit is 6 min)
 };
 
@@ -53,13 +55,13 @@ function syncBoardNow() {
   run_();
 }
 
-/** Creates the 15-minute timer (run once from the editor). */
+/** Creates the timer (run once from the editor, and again after changing everyMinutes). */
 function installTrigger() {
   ScriptApp.getProjectTriggers()
     .filter((t) => t.getHandlerFunction() === 'syncBoard')
     .forEach((t) => ScriptApp.deleteTrigger(t));
-  ScriptApp.newTrigger('syncBoard').timeBased().everyMinutes(15).create();
-  Logger.log('Trigger installed: syncBoard every 15 minutes');
+  ScriptApp.newTrigger('syncBoard').timeBased().everyMinutes(CONFIG.everyMinutes).create();
+  Logger.log(`Trigger installed: syncBoard every ${CONFIG.everyMinutes} minutes`);
 }
 
 function run_() {
@@ -138,8 +140,8 @@ function plan_(item, today, columns) {
   add(CONFIG.issueFields.start, 'issueField', item.start, start, { field: 'start' });
 
   let workedAt = item.workedAt;
-  if (item.column === columns.inProgress) {
-    if (open && (item.issueStatus || '').toLowerCase() !== CONFIG.issueStatus.toLowerCase()) {
+  if (item.column === columns.inProgress && open) {
+    if ((item.issueStatus || '').toLowerCase() !== CONFIG.issueStatus.toLowerCase()) {
       add('Issue status', 'issueStatus', item.issueStatus, CONFIG.issueStatus);
     }
     if (!workedAt) workedAt = today;
@@ -159,8 +161,15 @@ function plan_(item, today, columns) {
     add(f.untracked, 'boardField', item.untracked, untracked, { field: 'untracked' });
   }
 
-  add(f.barStart, 'boardField', item.barStart, workedAt || start, { field: 'barStart' });
-  add(f.barEnd, 'boardField', item.barEnd, end || untracked, { field: 'barEnd' });
+  const barEnd = end || untracked;
+  let barStart = workedAt || start;
+  if (barEnd && barStart > barEnd) {
+    // A bar cannot start after it ends (e.g. a hand-typed Start date later than the End date):
+    // fall back to Start date, then the creation day, then a one-day bar.
+    barStart = [start, day_(new Date(item.createdAt))].find((d) => d && d <= barEnd) || barEnd;
+  }
+  add(f.barStart, 'boardField', item.barStart, barStart, { field: 'barStart' });
+  add(f.barEnd, 'boardField', item.barEnd, barEnd, { field: 'barEnd' });
   return changes;
 }
 
@@ -208,7 +217,7 @@ function readBoard_(number) {
   const items = [];
   let after = null;
   do {
-    const p = graphql_(query, { org: CONFIG.org, n: number, after }).organization.projectV2;
+    const p = graphql_(query, { org: CONFIG.org, n: number, after }, true).organization.projectV2;
     if (!project) {
       const byName = {};
       p.fields.nodes.forEach((n) => n.name && (byName[n.name] = n.id));
@@ -260,9 +269,20 @@ function readIssueFieldIds_() {
   return ids;
 }
 
-function graphql_(query, variables) {
+function graphql_(query, variables, allowPartial) {
   const r = rest_('post', '/graphql', { query, variables });
-  if (r.errors) throw new Error(r.errors.map((e) => e.message).join('; '));
+  if (r.errors && allowPartial && r.data) {
+    log_(`Skipped ${r.errors.length} board items the token cannot read (pull requests, or issues in repositories it has no access to)`);
+    return r.data;
+  }
+  if (r.errors) {
+    const seen = {};
+    r.errors.forEach((e) => {
+      const key = `${e.message} at ${(e.path || []).map((p) => (typeof p === 'number' ? '#' : p)).join('.')}`;
+      seen[key] = (seen[key] || 0) + 1;
+    });
+    throw new Error(Object.keys(seen).map((k) => `${k} (x${seen[k]})`).join('; '));
+  }
   return r.data;
 }
 
