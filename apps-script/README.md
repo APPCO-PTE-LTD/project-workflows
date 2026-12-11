@@ -31,6 +31,8 @@ To add a board:
 3. Add `{ number: N, name: 'Product' }` to `CONFIG.projects`. If the board's columns aren't called *In Progress* and *Done*, add `board: { inProgress: '…', done: '…' }`.
 4. Run `syncBoardNow` with `DRY_RUN` on and check the log before writes reach the new board.
 
+If GitHub times out (504) or drops the connection, a call is retried twice (after 3 s, then 6 s) before the run gives up on that board; the next run catches up.
+
 Pull requests, draft items and archived items are skipped. A run only writes values that differ, so running it again changes nothing.
 
 ## Set up

@@ -39,7 +39,12 @@ const CONFIG = {
   workHours: { days: [1, 2, 3, 4, 5], from: 8, to: 20 }, // local time; runs outside are skipped
   everyMinutes: 5, // timer interval: 1, 5, 10, 15 or 30 (Apps Script's options). Run installTrigger after changing it
   maxRunMs: 5 * 60 * 1000, // whole run, all boards; stop early, the next run picks up the rest (Apps Script limit is 6 min)
+  pageSize: 50, // board items per GraphQL page; smaller pages make GitHub 504s less likely
+  retries: 2, // extra attempts for a GitHub call that times out, drops, or returns 5xx
+  retryWaitMs: 3000, // pause before the first retry; doubles each time
 };
+
+let runStarted_ = Date.now(); // reset by run_(); retries stop once the run's time budget is spent
 
 const API = 'https://api.github.com';
 const API_VERSION = '2026-03-10';
@@ -65,6 +70,7 @@ function installTrigger() {
 }
 
 function run_() {
+  runStarted_ = Date.now();
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(1000)) {
     Logger.log('Another run is in progress, skipping');
@@ -202,7 +208,7 @@ function readBoard_(number) {
   const f = CONFIG.boardFields;
   const query = `query($org:String!,$n:Int!,$after:String){organization(login:$org){projectV2(number:$n){
     id title fields(first:100){nodes{... on ProjectV2FieldCommon{id name}}}
-    items(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{
+    items(first:${CONFIG.pageSize},after:$after){pageInfo{hasNextPage endCursor} nodes{
       id isArchived
       column:fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}}
       workedAt:fieldValueByName(name:"${f.workedAt}"){... on ProjectV2ItemFieldDateValue{date}}
@@ -302,11 +308,26 @@ function rest_(method, path, body) {
     options.contentType = 'application/json';
     options.payload = JSON.stringify(body);
   }
-  const res = UrlFetchApp.fetch(API + path, options);
-  const code = res.getResponseCode();
-  const text = res.getContentText();
-  if (code >= 300) throw new Error(`${method.toUpperCase()} ${path} -> ${code} ${text.slice(0, 300)}`);
-  return text ? JSON.parse(text) : null;
+  // GitHub sometimes times out (504) or drops the connection ("Address unavailable").
+  // Every call here is safe to repeat (reads, and writes that set a fixed value), so retry those.
+  for (let attempt = 0; ; attempt++) {
+    let failure;
+    try {
+      const res = UrlFetchApp.fetch(API + path, options);
+      const code = res.getResponseCode();
+      const text = res.getContentText();
+      if (code < 300) return text ? JSON.parse(text) : null;
+      failure = new Error(`${method.toUpperCase()} ${path} -> ${code} ${text.slice(0, 300)}`);
+      if (code < 500) throw failure; // 4xx: retrying will not help
+    } catch (e) {
+      if (e === failure && !/-> 5\d\d /.test(e.message)) throw e;
+      failure = e;
+    }
+    const wait = CONFIG.retryWaitMs * Math.pow(2, attempt);
+    if (attempt >= CONFIG.retries || Date.now() - runStarted_ + wait > CONFIG.maxRunMs) throw failure;
+    log_(`Retrying ${method.toUpperCase()} ${path} in ${wait / 1000}s (${failure.message.split('\n')[0].slice(0, 120)})`);
+    Utilities.sleep(wait);
+  }
 }
 
 function day_(date) {
