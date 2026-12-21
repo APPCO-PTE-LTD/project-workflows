@@ -21,6 +21,8 @@
  *   GITHUB_TOKEN  required. Fine-grained PAT: org Projects read/write, org Issue fields read,
  *                 Issues read/write on every repository whose issues are on these boards.
  *   DRY_RUN       "false" to write. Anything else (or unset) only logs what would change.
+ *   ISSUE_FIELD_IDS  written by the script: the org issue field ids and when they were read. Delete it to
+ *                 force a fresh read (e.g. after renaming or recreating Start date / End date).
  */
 
 const CONFIG = {
@@ -42,6 +44,7 @@ const CONFIG = {
   pageSize: 50, // board items per GraphQL page; smaller pages make GitHub 504s less likely
   retries: 2, // extra attempts for a GitHub call that times out, drops, or returns 5xx
   retryWaitMs: 3000, // pause before the first retry; doubles each time
+  fieldIdsMaxAgeMs: 24 * 60 * 60 * 1000, // re-read the org issue field ids once a day; reuse them in between
 };
 
 let runStarted_ = Date.now(); // reset by run_(); retries stop once the run's time budget is spent
@@ -263,15 +266,39 @@ function readBoard_(number) {
   return { project, items };
 }
 
-/** Numeric ids of the org issue fields, for the REST issue-field-values endpoint. */
+/**
+ * Numeric ids of the org issue fields, for the REST issue-field-values endpoint.
+ * They almost never change, so they are kept in the ISSUE_FIELD_IDS script property and re-read
+ * from GitHub once a day. If GitHub cannot be reached, the saved ids are used, so a GitHub outage
+ * at this step no longer stops both boards.
+ */
 function readIssueFieldIds_() {
-  const all = rest_('get', `/orgs/${CONFIG.org}/issue-fields`);
+  const props = PropertiesService.getScriptProperties();
+  const names = JSON.stringify(CONFIG.issueFields);
+  let saved = null;
+  try {
+    saved = JSON.parse(props.getProperty('ISSUE_FIELD_IDS') || 'null');
+  } catch (e) {
+    saved = null;
+  }
+  if (saved && saved.names !== names) saved = null; // field names changed in CONFIG: the saved ids are not for them
+  if (saved && Date.now() - saved.savedAt < CONFIG.fieldIdsMaxAgeMs) return saved.ids;
+
+  let all;
+  try {
+    all = rest_('get', `/orgs/${CONFIG.org}/issue-fields`);
+  } catch (e) {
+    if (!saved) throw e;
+    log_(`Using saved issue field ids from ${new Date(saved.savedAt).toISOString()}: GitHub unreachable (${e.message.split('\n')[0].slice(0, 120)})`);
+    return saved.ids;
+  }
   const ids = {};
   Object.keys(CONFIG.issueFields).forEach((k) => {
     const hit = all.find((x) => x.name === CONFIG.issueFields[k]);
     if (!hit) throw new Error(`${CONFIG.org} has no issue field named "${CONFIG.issueFields[k]}"`);
     ids[k] = hit.id;
   });
+  props.setProperty('ISSUE_FIELD_IDS', JSON.stringify({ names, ids, savedAt: Date.now() }));
   return ids;
 }
 
