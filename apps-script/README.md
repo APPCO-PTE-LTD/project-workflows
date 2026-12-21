@@ -33,6 +33,8 @@ To add a board:
 
 If GitHub times out (504) or drops the connection, a call is retried twice (after 3 s, then 6 s) before the run gives up on that board; the next run catches up.
 
+The org issue field ids (Start date, End date) are saved in the `ISSUE_FIELD_IDS` script property and re-read from GitHub once a day. If GitHub cannot be reached for that read, the saved ids are used, so the boards still sync. Delete `ISSUE_FIELD_IDS` to force a fresh read, for example after renaming or recreating those fields.
+
 Pull requests, draft items and archived items are skipped. A run only writes values that differ, so running it again changes nothing.
 
 ## Set up
